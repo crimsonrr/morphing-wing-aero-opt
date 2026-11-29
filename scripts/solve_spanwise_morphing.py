@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd 
 import aerosandbox as asb
 import scipy
-from scipy import integrate
+from scipy import integrate, interpolate
 
 vinf = 50.17 # freestream velocity
 c = 0.2 # chord length 
@@ -44,12 +44,41 @@ def verify_branches(Cl_target, I):
     else: 
         print("p =2 Branches DO NOT agree!")
 
+def load_aero_tables(): 
+    Cl_matrix = pd.read_csv("data/Cl_2D_RANS_matrix.csv", index_col=0)
+    Cd_matrix = pd.read_csv("data/Cd_2D_RANS_matrix.csv", index_col=0)
+
+    Cl_values = Cl_matrix.to_numpy(dtype=float)
+    Cd_values = Cd_matrix.to_numpy(dtype=float)
+
+    deltas = Cl_matrix.index.to_numpy(dtype=float) # rows -0.1 to 0.1
+    alphas = Cl_matrix.columns.to_numpy(dtype=float) # column headers 0 - 12
+
+# queries the 2D RANS lookup table for the local lift/drag coefficient at a particular (drag, alpha) point
+    Cl_interp = interpolate.RegularGridInterpolator((deltas, alphas), Cl_values, method='cubic', bounds_error=False, fill_value=None)
+    Cd_interp = interpolate.RegularGridInterpolator((deltas, alphas), Cd_values, method='cubic', bounds_error=False, fill_value=None)
+
+    return Cl_interp, Cd_interp
+
+def compute_llt_from_gamma(gamma_y, theta_k, vinf, b, n, AR, n_modes=31): 
+# project gamma_y into Glauert sine modes An (n = 1,2,...,M):
+
+    An = (2 / np.pi) * np.trapezoid((gamma_y / (2 * b * vinf)) * np.sin(n * theta_k), x=theta_k) 
+
+
 if __name__ == "__main__": 
     Cl_target = 0.5 
     p = 2 
 
     theta_k, y_stations = generated_morphed_naca4412(n_points=101)
     gamma_y, Cl_2d = calculate_circulation(Cl_target, y_stations, p, vinf, b, S, c)
-    print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
 
+    Cl_interp, Cd_interp = load_aero_tables()
+
+    print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
     print(y_stations[0], y_stations[50], y_stations[-1]) # verifies that the spanwise positions are correct
+    print("min Cl_2d:", Cl_2d.min(), "center Cl_2d:", Cl_2d[50], "max Cl_2d:", Cl_2d.max())
+
+    print(Cl_interp([[0.0, 4.0]]))
+    print(Cd_interp([[0.0, 4.0]]))
+    
