@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd 
 import aerosandbox as asb
 import scipy
-from scipy import integrate, interpolate
+from scipy import integrate, interpolate, optimize
 
 vinf = 50.17 # freestream velocity
 c = 0.2 # chord length 
@@ -92,17 +92,79 @@ def compute_llt_from_gamma(gamma_y, theta_k, vinf, b, AR, n_modes=31):
 
     return CL, CDi, e, alpha_i_deg, An
 
+def solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, n_modes=31):
+    n_arr = np.arange(1, n_modes + 1)
+    th_col = np.linspace(0.0, np.pi, n_modes + 2)[1:-1]
+    sin_n_col = np.sin(np.outer(th_col, n_arr))
+    sin_col = np.sin(th_col)
+    delta_col = np.interp(th_col, theta_k, delta_y)
+
+    # allows Cl to approach zero at the wingtips 
+    def eval_cl(delta_arr, alpha_arr):
+        alpha_clamped = np.clip(alpha_arr, 0.0, 12.0)
+        cl_val = Cl_interp(np.column_stack([delta_arr, alpha_clamped]))
+        neg_mask = alpha_arr < 0.0
+        if np.any(neg_mask):
+            d_neg = delta_arr[neg_mask]
+            cl_0 = Cl_interp(np.column_stack([d_neg, np.zeros_like(d_neg)]))
+            cl_1 = Cl_interp(np.column_stack([d_neg, np.ones_like(d_neg)]))
+            cl_val[neg_mask] = cl_0 + (cl_1 - cl_0) * alpha_arr[neg_mask]
+        return cl_val
+
+    # Glauert collocation residual in Fourier mode space - vortex circulation must equal 2D airfoil 2D circulation (LLT)
+    def residual(An_vec):
+        gamma_col = 2.0 * b * vinf * (sin_n_col @ An_vec)
+        ai_rad_col = (sin_n_col @ (n_arr * An_vec)) / sin_col
+        alpha_eff_col = alpha_geom - np.degrees(ai_rad_col)
+        cl_col = eval_cl(delta_col, alpha_eff_col)
+        return gamma_col - 0.5 * vinf * c * cl_col
+
+    sol = optimize.root(residual, np.zeros(n_modes))
+    An = sol.x
+
+    CL = np.pi * AR * An[0]
+    CDi = np.pi * AR * np.sum(n_arr * An**2)
+    e = CL**2 / (np.pi * AR * CDi) if CDi > 0 else 1.0
+
+    # reconstruct spanwise distributions on the 101-point theta_k grid
+    sin_n_full = np.sin(np.outer(theta_k, n_arr))
+    gamma_y = 2.0 * b * vinf * (sin_n_full @ An)
+
+    alpha_i_rad = np.zeros_like(theta_k)
+    alpha_i_rad[1:-1] = (sin_n_full[1:-1] @ (n_arr * An)) / np.sin(theta_k[1:-1])
+    alpha_i_deg = np.degrees(alpha_i_rad)
+
+    alpha_eff = alpha_geom - alpha_i_deg[1:-1]
+    Cl_int = eval_cl(delta_y[1:-1], alpha_eff)
+    Cd_int = Cd_interp(np.column_stack([delta_y[1:-1], np.clip(alpha_eff, 0.0, 12.0)]))
+
+    Cd_local = np.zeros_like(theta_k)
+    Cd_local[1:-1] = Cd_int
+    Cd_local[0] = Cd_local[1]
+    Cd_local[-1] = Cd_local[-2]
+
+    CDp = np.trapezoid(Cd_local * c, x=y_stations) / S
+    CD_total = CDi + CDp
+    L_over_D = CL / CD_total if CD_total > 0 else 0.0
+    Cl_local = (2.0 * gamma_y) / (vinf * c)
+
+    return CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int
+
 if __name__ == "__main__": 
     Cl_target = 0.5 
     p = 2 
     AR = b/c 
+    alpha_geom = 4.0 # arbitrary AoA 
 
     theta_k, y_stations = generated_morphed_naca4412(n_points=101)
+    delta_y = np.zeros_like(theta_k) # arbitrary flat wing 
     gamma_y, Cl_2d = calculate_circulation(Cl_target, y_stations, p, vinf, b, S, c)
 
     Cl_interp, Cd_interp = load_aero_tables()
 
     CL, CDi, e, alpha_i_deg, An = compute_llt_from_gamma(gamma_y, theta_k, vinf, b, AR, n_modes=31)
+
+    CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
 
     print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
     print(y_stations[0], y_stations[50], y_stations[-1]) # verifies that the spanwise positions are correct
@@ -116,3 +178,5 @@ if __name__ == "__main__":
     print(alpha_i_deg[1])
     print(alpha_i_deg[50])
     print(alpha_i_deg[-2])
+
+    print("Flat wing:", CL, CDi, CDp, CD_total, L_over_D, e)
