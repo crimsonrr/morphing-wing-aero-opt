@@ -150,6 +150,20 @@ def solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_in
 
     return CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int
 
+def solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR):
+        delta_zero = np.zeros_like(theta_k)
+
+        def cl_residual(alpha_deg):
+            CL = solve_forward_llt(alpha_deg, delta_zero, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, n_modes=31)[0]
+
+            return CL - Cl_target
+
+        alpha_trim = optimize.brentq(cl_residual, -2.0, 12.0, xtol=1e-5) # the exact angle of attack required to make Cl - Cl_target (residual) = 0
+
+        CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_forward_llt(alpha_trim, delta_zero, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, n_modes=31)
+        
+        return CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int
+
 if __name__ == "__main__": 
     Cl_target = 0.5 
     p = 2 
@@ -164,7 +178,9 @@ if __name__ == "__main__":
 
     CL, CDi, e, alpha_i_deg, An = compute_llt_from_gamma(gamma_y, theta_k, vinf, b, AR, n_modes=31)
 
-    CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+   # CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+
+    CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
 
     print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
     print(y_stations[0], y_stations[50], y_stations[-1]) # verifies that the spanwise positions are correct
@@ -179,4 +195,5 @@ if __name__ == "__main__":
     print(alpha_i_deg[50])
     print(alpha_i_deg[-2])
 
-    print("Flat wing:", CL, CDi, CDp, CD_total, L_over_D, e)
+    print("Flat Baseline wing:", CL, CDi, CDp, CD_total, L_over_D, e)
+    print("Trimmed AoA: ", alpha_geom)
