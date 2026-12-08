@@ -164,8 +164,61 @@ def solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, v
         
         return CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int
 
+def deflection_from_modes(coeffs, theta_k): 
+    # build the deflection distribtion from cosine curves for time efficiency and accuracy 
+    delta_y = np.zeros_like(theta_k)
+
+    for j, d_j in enumerate(coeffs): 
+        delta_y += d_j * np.cos(2 * j * theta_k) 
+
+    return delta_y
+
+def optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, delta_bounds=(-0.04, 0.04), n_shape_modes=5): 
+
+    def unpack_vars(x): 
+        alpha_geom = x[0] * 100.0 
+        coeffs = x[1:]
+        delta_y = deflection_from_modes(coeffs, theta_k) 
+
+        return alpha_geom, delta_y
+    
+    cache = {"x": None, "res": None}
+
+    def evaluate(x):
+        if cache["x"] is not None and np.array_equal(x, cache["x"]):
+
+            return cache["res"]
+
+        alpha_geom, delta_y = unpack_vars(x)
+        res = solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+        cache["x"] = x.copy()
+        cache["res"] = res
+
+        return res
+
+    x0 = np.zeros(1 + n_shape_modes)
+    x0[0] = 0.03 # start near 3 degrees AoA
+    var_bounds = [(0.00, 0.12)] + [(-0.15, 0.15)] * n_shape_modes
+
+    half_idx = len(theta_k) // 2 + 1 # checks that the first 51 stations cover the whole wing 
+
+    d_min, d_max = delta_bounds
+
+# constraints for SLSQP when its computing the min drag
+    constraints = [
+    {"type": "eq", "fun": lambda x: evaluate(x)[0] - Cl_target},
+    {"type": "ineq", "fun": lambda x: unpack_vars(x)[1][:half_idx] - d_min},
+    {"type": "ineq", "fun": lambda x: d_max - unpack_vars(x)[1][:half_idx]},
+    ]
+
+    opt = optimize.minimize(lambda x: evaluate(x)[8], x0, method="SLSQP", bounds=var_bounds, constraints=constraints, options={"ftol": 1e-7, "eps": 1e-5, "maxiter": 150})
+
+    best = evaluate(opt.x)
+
+    return best, opt.success, opt.message 
+
 if __name__ == "__main__": 
-    Cl_target = 0.5 
+    Cl_target = 0.5
     p = 2 
     AR = b/c 
     alpha_geom = 4.0 # arbitrary AoA 
@@ -182,6 +235,8 @@ if __name__ == "__main__":
 
     CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
 
+    best, success, msg = optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+
     print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
     print(y_stations[0], y_stations[50], y_stations[-1]) # verifies that the spanwise positions are correct
     print("min Cl_2d:", Cl_2d.min(), "center Cl_2d:", Cl_2d[50], "max Cl_2d:", Cl_2d.max())
@@ -197,3 +252,16 @@ if __name__ == "__main__":
 
     print("Flat Baseline wing:", CL, CDi, CDp, CD_total, L_over_D, e)
     print("Trimmed AoA: ", alpha_geom)
+
+# morphing wing optimization
+    print(success)
+    print(best[0]) # CL
+    print(best[1]) # Cdi 
+    print(best[2]) # e 
+    print(best[5]) # Cdp 
+    print(best[8]) # CD_total 
+    print(best[7]) # L/D
+    print(best[9]) # alpha_geom
+
+# trailing edge deflection distribution (washout)
+    print("delta tip, mid, center:", best[10][0], best[10][25], best[10][50])
