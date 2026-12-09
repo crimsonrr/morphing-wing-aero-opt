@@ -3,6 +3,8 @@ import pandas as pd
 import aerosandbox as asb
 import scipy
 from scipy import integrate, interpolate, optimize
+import os
+import matplotlib.pyplot as plt
 
 vinf = 50.17 # freestream velocity
 c = 0.2 # chord length 
@@ -173,7 +175,7 @@ def deflection_from_modes(coeffs, theta_k):
 
     return delta_y
 
-def optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, delta_bounds=(-0.04, 0.04), n_shape_modes=5): 
+def optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, delta_bounds=(-0.1, 0.1), n_shape_modes=5): 
 
     def unpack_vars(x): 
         alpha_geom = x[0] * 100.0 
@@ -217,8 +219,182 @@ def optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp,
 
     return best, opt.success, opt.message 
 
+# compares rigid baseline, uniform morphing, and spanwise moprphing across target CL values and exports a summary CSV
+def run_comparison_sweep(
+    target_CLs, theta_k, y_stations, Cl_interp, Cd_interp,
+    vinf, b, c, S, AR, delta_bounds=(-0.04, 0.04), out_dir="results"
+):
+    os.makedirs(out_dir, exist_ok=True)
+    rows = []
+    details = {}
+
+    for cl_tgt in target_CLs:
+        print(f"Solving CL = {cl_tgt:.2f}...", flush=True)
+
+        base = solve_rigid_baseline(
+            cl_tgt, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR
+        )
+        unif, unif_ok, _ = optimize_morphing_wing(
+            cl_tgt, theta_k, y_stations, Cl_interp, Cd_interp,
+            vinf, b, c, S, AR, delta_bounds=delta_bounds, n_shape_modes=1
+        )
+        span, span_ok, _ = optimize_morphing_wing(
+            cl_tgt, theta_k, y_stations, Cl_interp, Cd_interp,
+            vinf, b, c, S, AR, delta_bounds=delta_bounds, n_shape_modes=5
+        )
+
+        drag_saved_unif = 100.0 * (base[8] - unif[8]) / base[8]
+        drag_saved_span = 100.0 * (base[8] - span[8]) / base[8]
+        ld_gain_span = 100.0 * (span[7] - base[7]) / base[7]
+
+        rows.append({
+            "CL_target": cl_tgt,
+            "Base_AoA_deg": base[9],
+            "Base_CDi": base[1],
+            "Base_CDp": base[5],
+            "Base_CD_total": base[8],
+            "Base_L/D": base[7],
+            "Base_e": base[2],
+            "Unif_CD_total": unif[8],
+            "Unif_L/D": unif[7],
+            "Unif_Drag_Saved_%": drag_saved_unif,
+            "Span_AoA_deg": span[9],
+            "Span_CDi": span[1],
+            "Span_CDp": span[5],
+            "Span_CD_total": span[8],
+            "Span_L/D": span[7],
+            "Span_e": span[2],
+            "Span_Drag_Saved_%": drag_saved_span,
+            "Span_L/D_Gain_%": ld_gain_span,
+            "Span_Tip_mm": span[10][0] * c * 1000.0,
+            "Span_Center_mm": span[10][len(theta_k) // 2] * c * 1000.0,
+            "Unif_OK": unif_ok,
+            "Span_OK": span_ok,
+        })
+        details[round(cl_tgt, 4)] = {"base": base, "unif": unif, "span": span}
+
+    df = pd.DataFrame(rows)
+    csv_path = os.path.join(out_dir, "llt_study_summary.csv")
+    df.to_csv(csv_path, index=False)
+    print(f"\nSaved summary table to {csv_path}")
+    print(df.to_string(index=False))
+    return df, details
+
+
+def generate_isef_plots(
+    df, details, theta_k, y_stations, vinf, b, S, c,
+    highlight_CLs=(0.50, 0.80, 1.00), out_dir="results"
+):
+    """#2: Generates 4 publication-quality figures for ISEF."""
+    os.makedirs(out_dir, exist_ok=True)
+    eta = y_stations / (b / 2.0)
+
+    # --- Figure 1: Spanwise Morphing Deflection Schedule ---
+    fig1, ax1 = plt.subplots(figsize=(7.5, 4.8))
+    for cl_val in highlight_CLs:
+        key = round(cl_val, 4)
+        if key in details:
+            z_tip_mm = details[key]["span"][10] * c * 1000.0
+            ax1.plot(eta, z_tip_mm, linewidth=2.2, label=f"$C_L = {cl_val:.2f}$")
+    ax1.axhline(0.0, color="gray", linestyle=":", linewidth=1.0)
+    ax1.set_title("Optimal Spanwise Trailing-Edge Displacement")
+    ax1.set_xlabel("Normalized Span $2y/b$")
+    ax1.set_ylabel("TE Tip Displacement $z_{\\mathrm{tip}}$ (mm)  [+ down, - up]")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+    fig1.tight_layout()
+    fig1.savefig(os.path.join(out_dir, "fig1_morphing_deflection_shape.png"), dpi=300)
+
+    # spanwise lift distribution at CL = 0.80 (or middle highlight) ---
+    ref_cl = highlight_CLs[1] if len(highlight_CLs) > 1 else highlight_CLs[0]
+    key_ref = round(ref_cl, 4)
+    if key_ref in details:
+        _, cl_elliptic = calculate_circulation(ref_cl, y_stations, 2, vinf, b, S, c)
+        fig2, ax2 = plt.subplots(figsize=(7.5, 4.8))
+        ax2.plot(eta, details[key_ref]["base"][6], "--", linewidth=2.0, label="Rigid Baseline ($\\delta = 0$)")
+        ax2.plot(eta, details[key_ref]["span"][6], linewidth=2.4, label="Optimal Spanwise Morphed ($C^1$)")
+        ax2.plot(eta, cl_elliptic, ":", linewidth=2.0, label="Ideal Elliptical Target ($p = 2$)")
+        ax2.set_title(f"Spanwise Section Lift Distribution at $C_L = {ref_cl:.2f}$")
+        ax2.set_xlabel("Normalized Span $2y/b$")
+        ax2.set_ylabel("Local Lift Coefficient $C_l(y)$")
+        ax2.grid(True, alpha=0.3)
+        ax2.legend()
+        fig2.tight_layout()
+        fig2.savefig(os.path.join(out_dir, "fig2_spanwise_lift_distribution.png"), dpi=300)
+
+    # 3D drag polar & L/D efficiency
+    fig3, (ax3a, ax3b) = plt.subplots(1, 2, figsize=(12.5, 4.8))
+    ax3a.plot(df["Base_CD_total"], df["CL_target"], "o--", label="Rigid Baseline")
+    ax3a.plot(df["Unif_CD_total"], df["CL_target"], "s-.", label="Uniform Morphing (1-DOF)")
+    ax3a.plot(df["Span_CD_total"], df["CL_target"], "^-", linewidth=2.2, label="Spanwise Morphing (5-Mode)")
+    ax3a.set_title("3D Wing Drag Polar")
+    ax3a.set_xlabel("Total 3D Drag Coefficient $C_D$")
+    ax3a.set_ylabel("3D Lift Coefficient $C_L$")
+    ax3a.grid(True, alpha=0.3)
+    ax3a.legend()
+
+    ax3b.plot(df["CL_target"], df["Base_L/D"], "o--", label="Rigid Baseline")
+    ax3b.plot(df["CL_target"], df["Unif_L/D"], "s-.", label="Uniform Morphing (1-DOF)")
+    ax3b.plot(df["CL_target"], df["Span_L/D"], "^-", linewidth=2.2, label="Spanwise Morphing (5-Mode)")
+    ax3b.set_title("3D Aerodynamic Efficiency ($L/D$)")
+    ax3b.set_xlabel("3D Lift Coefficient $C_L$")
+    ax3b.set_ylabel("3D $L/D$")
+    ax3b.grid(True, alpha=0.3)
+    ax3b.legend()
+    fig3.tight_layout()
+    fig3.savefig(os.path.join(out_dir, "fig3_drag_polar_and_efficiency.png"), dpi=300)
+
+    # drag breakdown (CDi vs. CDp)
+    sub = df[df["CL_target"].round(4).isin([round(x, 4) for x in highlight_CLs])]
+    if not sub.empty:
+        fig4, ax4 = plt.subplots(figsize=(8.0, 4.8))
+        x_pos = np.arange(len(sub))
+        w = 0.34
+        ax4.bar(x_pos - w / 2, sub["Base_CDi"], w, label="Rigid $C_{D,i}$", color="#4C72B0")
+        ax4.bar(x_pos - w / 2, sub["Base_CDp"], w, bottom=sub["Base_CDi"], label="Rigid $C_{D,p}$", color="#9BB6DF")
+        ax4.bar(x_pos + w / 2, sub["Span_CDi"], w, label="Morphed $C_{D,i}$", color="#DD8452")
+        ax4.bar(x_pos + w / 2, sub["Span_CDp"], w, bottom=sub["Span_CDi"], label="Morphed $C_{D,p}$", color="#F2B896")
+        ax4.set_xticks(x_pos)
+        ax4.set_xticklabels([f"$C_L = {v:.2f}$" for v in sub["CL_target"]])
+        ax4.set_title("3D Drag Breakdown: Induced ($C_{D,i}$) + Profile ($C_{D,p}$)")
+        ax4.set_ylabel("Drag Coefficient")
+        ax4.grid(True, axis="y", alpha=0.3)
+        ax4.legend(ncol=2)
+        fig4.tight_layout()
+        fig4.savefig(os.path.join(out_dir, "fig4_drag_breakdown.png"), dpi=300)
+
+    plt.show()
+
+# comparison study comparing the rigid NACA 4412 wing at alpha = 4 against AeroSandbox and LiftingLine 
+def verify_with_aerosandbox(
+    theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, alpha_deg=4.0
+):
+    ours = solve_forward_llt(
+        alpha_deg, np.zeros_like(theta_k), theta_k, y_stations,
+        Cl_interp, Cd_interp, vinf, b, c, S, AR
+    )
+
+    wing = asb.Wing(
+        name="NACA4412_Rectangular",
+        symmetric=True,
+        xsecs=[
+            asb.WingXSec(xyz_le=[0.0, 0.0, 0.0], chord=c, twist=0.0, airfoil=asb.Airfoil("naca4412")),
+            asb.WingXSec(xyz_le=[0.0, b / 2.0, 0.0], chord=c, twist=0.0, airfoil=asb.Airfoil("naca4412")),
+        ],
+    )
+    airplane = asb.Airplane(name="UAV_Wing", wings=[wing])
+    op_point = asb.OperatingPoint(velocity=vinf, alpha=alpha_deg)
+
+    vlm_res = asb.VortexLatticeMethod(airplane=airplane, op_point=op_point).run()
+    ll_res = asb.LiftingLine(airplane=airplane, op_point=op_point).run()
+
+    print(f"\n--- Independent Verification at Rigid AoA = {alpha_deg:.1f} deg ---")
+    print(f" RANS-LLT   : CL = {ours[0]:.4f}, CDi = {ours[1]:.5f}, CD_total = {ours[8]:.5f}")
+    print(f"AeroSandbox VLM : CL = {vlm_res['CL']:.4f}, CDi = {vlm_res['CD']:.5f} (inviscid 3D)")
+    print(f"AeroSandbox LLT : CL = {ll_res['CL']:.4f}, CD_total = {ll_res['CD']:.5f} (NeuralFoil)")
+
 if __name__ == "__main__": 
-    Cl_target = 0.5
+    Cl_target = 0.2
     p = 2 
     AR = b/c 
     alpha_geom = 4.0 # arbitrary AoA 
@@ -233,9 +409,27 @@ if __name__ == "__main__":
 
    # CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_forward_llt(alpha_geom, delta_y, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
 
-    CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+# solve rigid baseline can only converge for Cl values [0.13, 1.14]
+    # CL, CDi, e, alpha_i_deg, An, CDp, Cl_local, L_over_D, CD_total, alpha_geom, delta_y, Cl_int, Cd_int = solve_rigid_baseline(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
 
+    # optimize morphing wing can only conver for Cl values [-.0.62, 1.61] when d_bounds [-0.1, 0.1]
     best, success, msg = optimize_morphing_wing(Cl_target, theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR)
+
+    target_CLs = [0.20, 0.35, 0.50, 0.65, 0.80, 0.95, 1.00, 1.10]
+
+    # AeroSandbox verification on rigid wing at alpha = 4.0 deg
+    verify_with_aerosandbox(theta_k, y_stations, Cl_interp, Cd_interp, vinf, b, c, S, AR, alpha_deg=4.0)
+
+    # 3-way comparison sweep (try (-0.04, 0.04) or (-0.02, 0.04)
+    df_summary, sweep_details = run_comparison_sweep(
+        target_CLs, theta_k, y_stations, Cl_interp, Cd_interp,
+        vinf, b, c, S, AR, delta_bounds=(-0.04, 0.04)
+    )
+    # generate all figures
+    generate_isef_plots(
+        df_summary, sweep_details, theta_k, y_stations, vinf, b, S, c,
+        highlight_CLs=(0.50, 0.80, 1.00)
+    )
 
     print(np.trapezoid(Cl_2d * c, x=y_stations) / S) # integrates the 101 local 2d lift coefficients to get back to the original 3D target lift coefficient 
     print(y_stations[0], y_stations[50], y_stations[-1]) # verifies that the spanwise positions are correct
@@ -250,8 +444,8 @@ if __name__ == "__main__":
     print(alpha_i_deg[50])
     print(alpha_i_deg[-2])
 
-    print("Flat Baseline wing:", CL, CDi, CDp, CD_total, L_over_D, e)
-    print("Trimmed AoA: ", alpha_geom)
+    # print("Flat Baseline wing:", CL, CDi, CDp, CD_total, L_over_D, e)
+    # print("Trimmed AoA: ", alpha_geom)
 
 # morphing wing optimization
     print(success)
